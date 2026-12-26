@@ -27,20 +27,99 @@ export class KrikbuzzDB {
       fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
     }
 
-    this.db = this.openDatabase(resolvedPath);
-    this.migrate();
-    this.seedDefaults();
+    let opened: DatabaseSync | null = null;
+    try {
+      opened = this.openDatabase(resolvedPath);
+      this.db = opened;
+      this.migrate();
+      this.seedDefaults();
+    } catch (err: unknown) {
+      if (resolvedPath !== ':memory:' && this.isCorruptionError(err)) {
+        try {
+          opened?.close();
+        } catch {}
+        this.quarantineDatabase(resolvedPath, err);
+        this.db = this.openDatabase(resolvedPath, { skipIntegrityCheck: true });
+        this.migrate();
+        this.seedDefaults();
+      } else {
+        throw err;
+      }
+    }
   }
 
-  private openDatabase(resolvedPath: string): DatabaseSync {
+  private isCorruptionError(err: unknown): boolean {
+    const code = (err as { code?: string; errcode?: number })?.code;
+    const errcode = (err as { code?: string; errcode?: number })?.errcode;
+    const msg = err instanceof Error ? err.message : String(err);
+    return (
+      errcode === 11 ||
+      (code === 'ERR_SQLITE_ERROR' &&
+        /malformed|not a database|integrity check failed|btreeInitPage|missing from index/i.test(msg))
+    );
+  }
+
+  private quarantineDatabase(resolvedPath: string, err: unknown): void {
+    const msg = err instanceof Error ? err.message : String(err);
+    const stamp = Date.now();
+    for (const suffix of ['', '-wal', '-shm', '-journal']) {
+      const candidate = `${resolvedPath}${suffix}`;
+      if (fs.existsSync(candidate)) {
+        try {
+          fs.renameSync(candidate, `${candidate}.corrupt-${stamp}`);
+        } catch {
+          try {
+            fs.unlinkSync(candidate);
+          } catch {}
+        }
+      }
+    }
+    // Keep at most the most recent corrupt backup to avoid filling disk
+    try {
+      const dir = path.dirname(resolvedPath);
+      const base = path.basename(resolvedPath);
+      const backups = fs
+        .readdirSync(dir)
+        .filter((f) => f.startsWith(`${base}.corrupt-`))
+        .sort();
+      for (const old of backups.slice(0, Math.max(0, backups.length - 1))) {
+        try {
+          fs.unlinkSync(path.join(dir, old));
+        } catch {}
+      }
+    } catch {}
+    console.warn(
+      `[krikbuzz] Recovered from corrupted SQLite database (${msg.split('\n')[0]}); backed up old file with .corrupt-${stamp}.`
+    );
+  }
+
+  private openDatabase(
+    resolvedPath: string,
+    opts: { skipIntegrityCheck?: boolean } = {}
+  ): DatabaseSync {
     let conn: DatabaseSync | null = null;
     const init = (filePath: string): DatabaseSync => {
       conn = new DatabaseSync(filePath);
-      conn.exec('PRAGMA journal_mode = WAL;');
+      conn.exec('PRAGMA busy_timeout = 5000;');
+      conn.exec('PRAGMA journal_mode = DELETE;');
       conn.exec('PRAGMA synchronous = FULL;');
-      conn.exec('PRAGMA wal_autocheckpoint = 200;');
+      conn.exec('PRAGMA temp_store = MEMORY;');
       conn.exec('PRAGMA foreign_keys = ON;');
-      conn.prepare('PRAGMA quick_check;').get();
+      if (!opts.skipIntegrityCheck && resolvedPath !== ':memory:') {
+        const rows = conn.prepare('PRAGMA integrity_check;').all() as Array<{
+          integrity_check?: string;
+        }>;
+        const firstBad = rows.find((r) => r.integrity_check && r.integrity_check !== 'ok');
+        if (firstBad) {
+          throw Object.assign(
+            new Error(`SQLite integrity check failed: ${firstBad.integrity_check}`),
+            {
+              code: 'ERR_SQLITE_ERROR',
+              errcode: 11,
+            }
+          );
+        }
+      }
       return conn;
     };
 
@@ -52,27 +131,9 @@ export class KrikbuzzDB {
         openConn?.close();
       } catch {}
       conn = null;
-      const code = (err as { code?: string; errcode?: number })?.code;
-      const errcode = (err as { code?: string; errcode?: number })?.errcode;
-      if (resolvedPath !== ':memory:' && (code === 'ERR_SQLITE_ERROR' || errcode === 11)) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (errcode === 11 || /malformed|not a database/i.test(msg)) {
-          const stamp = Date.now();
-          for (const suffix of ['', '-wal', '-shm']) {
-            const candidate = `${resolvedPath}${suffix}`;
-            if (fs.existsSync(candidate)) {
-              try {
-                fs.renameSync(candidate, `${candidate}.corrupt-${stamp}`);
-              } catch {
-                try {
-                  fs.unlinkSync(candidate);
-                } catch {}
-              }
-            }
-          }
-          console.warn(`[krikbuzz] Recovered from corrupted SQLite database (${msg}); backed up old files with .corrupt-${stamp}.`);
-          return init(resolvedPath);
-        }
+      if (resolvedPath !== ':memory:' && !opts.skipIntegrityCheck && this.isCorruptionError(err)) {
+        this.quarantineDatabase(resolvedPath, err);
+        return init(resolvedPath);
       }
       throw err;
     }

@@ -37,11 +37,14 @@ async function request<T>(
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
-  const res = await fetch(apiUrl(path), { ...options, headers });
+  const method = (options.method ?? 'GET').toUpperCase();
+  const targetUrl = apiUrl(path);
+  const res = await fetch(targetUrl, { ...options, headers });
   const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
+    const fallback = `${method} ${path} failed (${res.status})`;
     throw new ApiError(
-      typeof body.error === 'string' ? body.error : `Request failed (${res.status})`,
+      typeof body.error === 'string' ? body.error : fallback,
       res.status,
       body
     );

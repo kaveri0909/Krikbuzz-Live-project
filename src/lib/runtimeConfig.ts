@@ -14,9 +14,14 @@ function normalizeHttpBase(raw: string | undefined): string {
   if (!trimmed) return '';
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
-    return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      console.warn(`[krikbuzz] Ignoring VITE_API_URL with unsupported protocol: ${parsed.protocol}`);
+      return '';
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, '').replace(/\/api$/i, '');
+    return parsed.origin + cleanPath;
   } catch {
+    console.warn('[krikbuzz] Invalid VITE_API_URL; expected full URL like https://your-backend.example.com');
     return '';
   }
 }
@@ -27,10 +32,14 @@ function normalizeWsBase(raw: string | undefined): string | null {
   if (!trimmed) return null;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'wss:' && parsed.protocol !== 'ws:') return null;
+    if (parsed.protocol !== 'wss:' && parsed.protocol !== 'ws:') {
+      console.warn(`[krikbuzz] Ignoring VITE_WS_URL with unsupported protocol: ${parsed.protocol}`);
+      return null;
+    }
     const basePath = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname.replace(/\/+$/, '') : '/ws';
     return `${parsed.protocol}//${parsed.host}${basePath}`;
   } catch {
+    console.warn('[krikbuzz] Invalid VITE_WS_URL; expected full URL like wss://your-backend.example.com/ws');
     return null;
   }
 }
